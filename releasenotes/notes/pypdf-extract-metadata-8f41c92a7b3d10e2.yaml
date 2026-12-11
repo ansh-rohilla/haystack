@@ -1,0 +1,7 @@
+---
+features:
+  - |
+    Added an ``extract_metadata`` parameter (default ``False``) to ``PyPDFToDocument`` to extract embedded PDF document
+    information (``pdf_title``, ``pdf_author``, ``pdf_subject``, ``pdf_keywords``, ``pdf_creator``, ``pdf_producer``,
+    ``pdf_created``, and ``pdf_modified``) into ``Document.meta``, matching the precedence order used by
+    ``HTMLToDocument``.

@@ -2,10 +2,13 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import io
 import logging
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+from pypdf import PdfWriter
 
 from haystack import Document
 from haystack.components.converters.pypdf import PyPDFExtractionMode, PyPDFToDocument
@@ -29,6 +32,7 @@ class TestPyPDFToDocument:
         assert pypdf_component.layout_mode_strip_rotated is True
         assert pypdf_component.layout_mode_font_height_weight == 1.0
         assert pypdf_component.link_format == LinkFormat.NONE
+        assert pypdf_component.extract_metadata is False
 
     def test_init_custom_params(self):
         pypdf_component = PyPDFToDocument(
@@ -40,6 +44,7 @@ class TestPyPDFToDocument:
             layout_mode_strip_rotated=False,
             layout_mode_font_height_weight=0.5,
             link_format="markdown",
+            extract_metadata=True,
         )
 
         assert pypdf_component.extraction_mode == PyPDFExtractionMode.LAYOUT
@@ -50,6 +55,7 @@ class TestPyPDFToDocument:
         assert pypdf_component.layout_mode_strip_rotated is False
         assert pypdf_component.layout_mode_font_height_weight == 0.5
         assert pypdf_component.link_format == LinkFormat.MARKDOWN
+        assert pypdf_component.extract_metadata is True
 
     def test_init_invalid_extraction_mode(self):
         with pytest.raises(ValueError):
@@ -69,6 +75,7 @@ class TestPyPDFToDocument:
                 "layout_mode_font_height_weight": 1.0,
                 "store_full_path": False,
                 "link_format": "none",
+                "extract_metadata": False,
             },
         }
 
@@ -84,6 +91,7 @@ class TestPyPDFToDocument:
                 "layout_mode_strip_rotated": True,
                 "layout_mode_font_height_weight": 1.0,
                 "link_format": "markdown",
+                "extract_metadata": True,
             },
         }
 
@@ -97,12 +105,14 @@ class TestPyPDFToDocument:
         assert instance.layout_mode_strip_rotated is True
         assert instance.layout_mode_font_height_weight == 1.0
         assert instance.link_format == LinkFormat.MARKDOWN
+        assert instance.extract_metadata is True
 
     def test_from_dict_defaults(self):
         data = {"type": "haystack.components.converters.pypdf.PyPDFToDocument", "init_parameters": {}}
         instance = PyPDFToDocument.from_dict(data)
         assert isinstance(instance, PyPDFToDocument)
         assert instance.extraction_mode == PyPDFExtractionMode.PLAIN
+        assert instance.extract_metadata is False
 
     def test_default_convert(self):
         mock_page1 = Mock()
@@ -314,3 +324,91 @@ class TestPyPDFToDocument:
             "structure, allowing structure to emerge according to the\nneeds of the users.[1]\n\n"
         )
         assert docs["documents"][2].content == expected
+
+    def test_run_with_extract_metadata_disabled_by_default(self, test_files_path):
+        sources = [test_files_path / "pdf" / "sample_pdf_1.pdf"]
+        doc = PyPDFToDocument().run(sources=sources)["documents"][0]
+
+        assert doc.meta == {"file_path": "sample_pdf_1.pdf"}
+
+    def test_run_with_extract_metadata(self, test_files_path):
+        sources = [test_files_path / "pdf" / "sample_pdf_1.pdf"]
+        default_doc = PyPDFToDocument().run(sources=sources)["documents"][0]
+        doc = PyPDFToDocument(extract_metadata=True).run(sources=sources)["documents"][0]
+
+        assert doc.content == default_doc.content
+        assert doc.meta["file_path"] == "sample_pdf_1.pdf"
+        assert doc.meta["pdf_title"] == "sample_pdf"
+        assert type(doc.meta["pdf_title"]) is str
+        assert doc.meta["pdf_creator"] == "Pages"
+        assert doc.meta["pdf_producer"] == "macOS Version 10.15.4 (Build 19E287) Quartz PDFContext"
+        assert doc.meta["pdf_created"] == "2020-06-02T12:27:28+00:00"
+        assert doc.meta["pdf_modified"] == "2020-06-02T12:27:28+00:00"
+        assert "pdf_author" not in doc.meta
+        assert "pdf_subject" not in doc.meta
+        assert "pdf_keywords" not in doc.meta
+
+    def test_run_with_extract_metadata_all_fields_and_skips_blank(self):
+        writer = PdfWriter()
+        writer.add_blank_page(width=72, height=72)
+        writer.add_metadata(
+            {
+                "/Title": "Quarterly Report",
+                "/Author": "Alice",
+                "/Subject": "Earnings",
+                "/Keywords": "finance, q3",
+                "/Creator": "Writer",
+                "/Producer": "pypdf",
+                "/CreationDate": "D:20240601101530+00'00'",
+                "/ModDate": "D:20240602112000Z",
+            }
+        )
+        buf = io.BytesIO()
+        writer.write(buf)
+
+        doc = PyPDFToDocument(extract_metadata=True).run(sources=[ByteStream(buf.getvalue())])["documents"][0]
+        assert doc.meta == {
+            "pdf_title": "Quarterly Report",
+            "pdf_author": "Alice",
+            "pdf_subject": "Earnings",
+            "pdf_keywords": "finance, q3",
+            "pdf_creator": "Writer",
+            "pdf_producer": "pypdf",
+            "pdf_created": "2024-06-01T10:15:30+00:00",
+            "pdf_modified": "2024-06-02T11:20:00+00:00",
+        }
+
+    @pytest.mark.parametrize(
+        ("meta", "expected_title"), [(None, "Stream title"), ({"pdf_title": "User title"}, "User title")]
+    )
+    def test_run_with_extract_metadata_precedence(self, test_files_path, meta, expected_title):
+        stream = ByteStream.from_file_path(
+            filepath=test_files_path / "pdf" / "sample_pdf_1.pdf", meta={"pdf_title": "Stream title"}
+        )
+        doc = PyPDFToDocument(extract_metadata=True).run(sources=[stream], meta=meta)["documents"][0]
+
+        assert doc.meta["pdf_title"] == expected_title
+        assert doc.meta["pdf_creator"] == "Pages"
+
+    def test_run_with_extract_metadata_skips_blank_and_malformed_fields(self):
+        writer = PdfWriter()
+        writer.add_blank_page(width=72, height=72)
+        writer.add_metadata({"/Title": "Valid Title", "/Author": "   ", "/CreationDate": "not-a-pdf-date"})
+        buf = io.BytesIO()
+        writer.write(buf)
+
+        doc = PyPDFToDocument(extract_metadata=True).run(sources=[ByteStream(buf.getvalue())])["documents"][0]
+        assert doc.meta == {"pdf_title": "Valid Title", "pdf_producer": "pypdf"}
+
+    def test_extract_pdf_metadata_handles_unreadable_metadata_object(self, caplog):
+        class BrokenReader:
+            @property
+            def metadata(self):
+                raise ValueError("corrupt info dict")
+
+        with caplog.at_level(logging.WARNING):
+            assert PyPDFToDocument._extract_pdf_metadata(BrokenReader(), "broken.pdf") == {}
+        assert "Could not read PDF metadata from broken.pdf" in caplog.text
+
+        empty_reader = SimpleNamespace(metadata=None)
+        assert PyPDFToDocument._extract_pdf_metadata(empty_reader, "empty.pdf") == {}
